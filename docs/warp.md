@@ -54,7 +54,9 @@ Each step launches four kernels:
 3. Propagate vertex-triangle candidates from temporal contacts, neighboring vertices, face adjacency, the hash, and reverse hints. Expand the selected frontier and compact the final top four.
 4. Derive edge candidates from current vertex contacts, temporal edge contacts, graph neighbors, and reverse hints; apply canonical ownership and compact the final top four.
 
-Four threads cooperate on each query. Rechecked temporal candidates supply a shared distance bound before new candidates are tested. Explicit register selection avoids dynamic vector indexing spills, and separate candidate loops avoid running hash loops on inactive steps. Device state is double-buffered. Reverse hints persist as candidates and are checked against current geometry; retaining them avoids clearing a large hint array each step. Closest nonlocal vertex hits are prioritized for propagation across creases, and rotating secondary edge probes improve coverage on irregular meshes.
+Four threads cooperate on each query, with one thread in each of four warps. Each warp visits 32 neighboring queries along the same candidate path. Rechecked temporal candidates supply a shared distance bound before new candidates are tested. A small struct carries distance and integer ID together through selection, replacing separate general axis reductions. Fixed-length candidate loops unroll, triangle-frontier expansion uses bounding-box rejection, and a zero fourth-nearest distance skips further distance evaluations because no candidate can improve that bound. Edge reverse hints still scatter before this rejection.
+
+Explicit register selection avoids dynamic vector indexing spills, and separate candidate loops avoid running hash loops on inactive steps. Device state is double-buffered. Reverse hints persist as candidates and are checked against current geometry; retaining them avoids clearing a large hint array each step. Closest nonlocal vertex hits are prioritized for propagation across creases, and rotating secondary edge probes improve coverage on irregular meshes.
 
 The implementation uses the standard Warp wheel; it does not require the optional `intersection-next` branch or a native Warp rebuild.
 
@@ -81,42 +83,44 @@ Timing is the median of three samples, each averaging five complete steady-state
 
 ## Validation
 
-The test suite checks random, parallel, and degenerate distance primitives against independent double-precision geometry, exact top-four selection on an unambiguous case, all eight adjacency slots, partial thread blocks, canonical and unique outputs, graph replay, reset, input validation, and teleporting previously contacting surfaces apart. It also proves that the off-stride hash path is skipped without motion and forced after motion. The existing CUDA topology and ownership regressions pass alongside these tests.
+The test suite checks random, parallel, and degenerate distance primitives against independent double-precision geometry, exact top-four selection on an unambiguous case, all eight adjacency slots, partial thread blocks, canonical and unique outputs, graph replay, reset, input validation, and teleporting previously contacting surfaces apart. It also proves that the off-stride hash path is skipped without motion and forced after motion. A direct cooperative-selection test covers warp boundaries, padded queries, absent contacts, ties, duplicates, and IDs too large for exact float32 representation. The existing CUDA topology and ownership regressions pass alongside these tests.
 
 ## Measurements
 
 Measured on 2026-12-08 with an NVIDIA L40 (48 GB), CUDA 13.4.92, host driver 570.158.01 with CUDA compatibility libraries, Warp 1.20.0, and Python 3.12.16. The container had a four-core CPU quota; its throttling counters did not increase during any of the three measurement batches. GPU work held an exclusive machine reservation.
 
-The [complete JSON report](warp_l40_20261208.json) contains individual timing samples, first-frame latency, per-scene quality, CPU counters, and source hashes. The CUDA reference is repository commit `7ec3dbe02aec702b8e90f43ccf2795836be62521`, built with the repository's `-O3 --use_fast_math` settings for `sm_89`. The original scene generator, oracle, and CUDA implementations are unchanged.
+The [complete JSON report](warp_l40_20261208_optimized.json) contains individual timing samples, first-frame latency, per-scene quality, CPU counters, source hashes, and kernel resource usage. The CUDA reference is repository commit `7ec3dbe02aec702b8e90f43ccf2795836be62521`, built with the repository's `-O3 --use_fast_math` settings for `sm_89`. The original scene generator, oracle, and CUDA implementations are unchanged. Warp reports both its toolkit and loaded driver API as CUDA 13.4.
 
 | Backend | Sum GPU ms/step, 12 scenes | Avg VT critical | Avg EE critical | Avg VT top-four | Avg EE top-four | Avg bloat | Invalid | Status |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
-| Pure Warp | **0.8062** | **99.923%** | **99.082%** | **99.734%** | **97.692%** | 0.3064 | 0 | PASS |
-| CUDA ST-kNN, hash stride 2 | 0.9414 | 99.821% | 98.907% | 99.602% | 97.316% | 0.3060 | 0 | PASS |
-| CUDA BVH8, stride 1 | 1.6300 | 100.000% | 99.983% | 100.000% | 99.988% | 0.3082 | 0 | PASS |
+| Pure Warp | **0.6520** | **99.923%** | **99.145%** | **99.730%** | **97.732%** | 0.3064 | 0 | PASS |
+| CUDA ST-kNN, hash stride 2 | 0.9443 | 99.817% | 98.906% | 99.600% | 97.318% | 0.3060 | 0 | PASS |
+| CUDA BVH8, stride 1 | 1.6309 | 100.000% | 99.983% | 100.000% | 99.988% | 0.3082 | 0 | PASS |
 
-Warp is **1.17× faster than CUDA ST-kNN** by the benchmark's sum-of-scene-times metric, with higher average recall in all four categories and nearly unchanged output bloat. It is **2.02× faster than CUDA BVH8**, with lower recall than that exhaustive baseline. These recall columns use the original three-frame scoring window; average single-frame VT/EE critical recall is 99.919%/99.067% for Warp and 99.817%/98.892% for CUDA ST-kNN. PASS uses the repository's published quality thresholds.
+Warp is **1.45× faster than CUDA ST-kNN** by the benchmark's sum-of-scene-times metric, with higher average recall in all four categories and nearly unchanged output bloat. It is **2.50× faster than CUDA BVH8**, with lower recall than that exhaustive baseline. These recall columns use the original three-frame scoring window; average single-frame VT/EE critical recall is 99.919%/99.131% for Warp and 99.814%/98.891% for CUDA ST-kNN. PASS uses the repository's published quality thresholds.
 
 | Scene | Warp ms/step | CUDA ST-kNN ms/step | CUDA BVH8 ms/step | Speedup over ST-kNN |
 |---|---:|---:|---:|---:|
-| 8K Two-Layer Shear | 0.0431 | 0.0515 | 0.0919 | 1.19× |
-| 8K Folding Impact | 0.0416 | 0.0424 | 0.0824 | 1.02× |
-| 8K Single-Layer Fold | 0.0514 | 0.0576 | 0.1200 | 1.12× |
-| 8K Rotated Crossing | 0.0545 | 0.0605 | 0.1019 | 1.11× |
-| 32K Two-Layer Shear | 0.1293 | 0.1076 | 0.2447 | 0.83× |
-| 32K Single-Layer Fold | 0.1335 | 0.1045 | 0.2253 | 0.78× |
-| 8K Tight Twist | 0.0533 | 0.0590 | 0.1336 | 1.11× |
-| 8K Fast Flick | 0.0445 | 0.0572 | 0.0545 | 1.29× |
-| Coarse X-Crossing | 0.0347 | 0.0546 | 0.0670 | 1.57× |
-| 10K Unstructured Fold | 0.0744 | 0.1182 | 0.1557 | 1.59× |
-| 12K Irregular Sleeve | 0.0778 | 0.1163 | 0.1479 | 1.50× |
-| Coarse-on-Fine Contact | 0.0683 | 0.1120 | 0.2051 | 1.64× |
+| 8K Two-Layer Shear | 0.0356 | 0.0522 | 0.0916 | 1.47× |
+| 8K Folding Impact | 0.0337 | 0.0424 | 0.0829 | 1.26× |
+| 8K Single-Layer Fold | 0.0377 | 0.0575 | 0.1198 | 1.53× |
+| 8K Rotated Crossing | 0.0438 | 0.0607 | 0.1024 | 1.38× |
+| 32K Two-Layer Shear | 0.1054 | 0.1085 | 0.2459 | 1.03× |
+| 32K Single-Layer Fold | 0.1006 | 0.1056 | 0.2266 | 1.05× |
+| 8K Tight Twist | 0.0397 | 0.0591 | 0.1329 | 1.49× |
+| 8K Fast Flick | 0.0330 | 0.0573 | 0.0545 | 1.74× |
+| Coarse X-Crossing | 0.0283 | 0.0546 | 0.0670 | 1.93× |
+| 10K Unstructured Fold | 0.0684 | 0.1181 | 0.1558 | 1.73× |
+| 12K Irregular Sleeve | 0.0726 | 0.1163 | 0.1476 | 1.60× |
+| Coarse-on-Fine Contact | 0.0533 | 0.1119 | 0.2040 | 2.10× |
 
-The two 32K scenes remain **20.1% and 27.7% slower** than CUDA ST-kNN. Warp uses four threads per query and merges their top-four lists, while CUDA ST-kNN uses one thread per query. This extra cooperative work is a likely throughput cost on larger meshes and remains an optimization target. On 32K shear, Warp also achieves higher EE top-four recall: 98.701% versus 95.779%. The current implementation wins the aggregate and ten individual timings, but has not achieved a large speedup across every mesh size. The 1.02× folding-impact difference is small and should not be treated as a robust advantage across machines.
+All 12 timings beat both CUDA backends in this run. The two 32K margins over ST-kNN are only **3% and 5%**, so they should not be treated as large or hardware-independent advantages. On 32K shear, Warp also achieves higher EE top-four recall: 98.694% versus 95.774%.
 
-The sum of first-frame GPU latencies is 0.9288 ms for Warp, 1.1538 ms for CUDA ST-kNN, and 1.9801 ms for CUDA BVH8. This excludes construction and compilation and does not establish cold-start recall. The normal quality evaluations follow the original Suite v3 evaluation schedule.
+Compared with the [first committed Warp implementation](warp_l40_20261208.json), summed GPU time falls from **0.8062 to 0.6520 ms**, a **19.1% reduction**, and both 32K timing regressions are removed. The smaller selection primitive reduces per-block shared memory from 14,512 to 3,248 bytes in the vertex kernel and from 8,368 to 3,248 bytes in the edge kernel. Unrolled candidate loops reduce edge-kernel register use from 96 to 80 registers per thread, with no local-memory allocation in either final query kernel. The four-warp query layout improves the large-fold timing further. These resource counts were read from the compiled CUDA kernels; the timing table comes from the unprofiled benchmark.
 
-Validation completed with **18 tests passed and 5 subtests passed**, including both existing CUDA regression modules:
+The sum of first-frame GPU latencies is 0.7906 ms for Warp, 1.1578 ms for CUDA ST-kNN, and 1.9794 ms for CUDA BVH8. This excludes construction and compilation and does not establish cold-start recall. The normal quality evaluations follow the original Suite v3 evaluation schedule.
+
+Validation completed with **19 tests passed and 5 subtests passed**, including both existing CUDA regression modules:
 
 ```bash
 uv run --no-sync pytest -q python/test_fast_collision_warp.py python/test_warp_geometry.py \

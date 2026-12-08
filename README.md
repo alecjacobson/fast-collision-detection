@@ -140,7 +140,7 @@ det.encode(positions_gpu)
 
 See [usage, implementation, and measured results](docs/warp.md) for graph integration, approximation limits, and benchmark methodology. Reserve the GPU when benchmarking on a shared machine.
 
-On an NVIDIA L40, the pure Warp implementation totals **0.806 ms** across Suite v3 versus **0.941 ms** for CUDA ST-kNN (**1.17× faster**, with higher average recall) and **1.630 ms** for CUDA BVH8 (**2.02× faster**, with lower recall). The two 32K scenes remain slower than ST-kNN; the full report includes every scene and source hashes.
+On an NVIDIA L40 with CUDA 13.4, the pure Warp implementation totals **0.652 ms** across Suite v3 versus **0.944 ms** for CUDA ST-kNN (**1.45× faster**, with higher average recall) and **1.631 ms** for CUDA BVH8 (**2.50× faster**, with lower recall). All 12 scenes are faster in this run, with modest 3–5% margins over ST-kNN on the two 32K scenes. The full report includes every scene, source hashes, and the earlier Warp comparison.
 
 ## NVIDIA CUDA Backend (`cuda/`)
 

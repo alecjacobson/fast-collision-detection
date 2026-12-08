@@ -4,9 +4,42 @@ import numpy as np
 import pytest
 import warp as wp
 
-from fast_collision_warp import WarpCollisionDetector
+from fast_collision_warp import WarpCollisionDetector, group_minimum
 from test_warp_geometry import edge_reference, triangle_reference
 from warp_collision_base import build_topology
+
+
+@wp.kernel
+def group_minimum_kernel(distances: wp.array2d[float], identifiers: wp.array2d[int],
+                         selected_ids: wp.array[int], selected_distances: wp.array[float]):
+    thread_id = wp.tid()
+    query = (thread_id // 128) * 32 + thread_id % 32
+    lane = (thread_id % 128) // 32
+    source = wp.min(query, distances.shape[0] - 1)
+    identifier, distance = group_minimum(distances[source, lane], identifiers[source, lane], query)
+    if lane == 0 and query < distances.shape[0]:
+        selected_ids[query] = identifier
+        selected_distances[query] = distance
+
+
+def test_cooperative_minimum():
+    """Select across warp boundaries while preserving large integer IDs and ties."""
+    random = np.random.default_rng(42)
+    distances = random.uniform(0, 1, (35, 4)).astype(np.float32)
+    identifiers = random.integers(1, 200_000_000, (35, 4), dtype=np.int32)
+    distances[0], identifiers[0] = [0, 0, 0, 0], [16_777_219, 16_777_218, 16_777_217, 16_777_220]
+    distances[1], identifiers[1] = [2, 2, 2, 2], [-1, -1, -1, -1]
+    distances[2], identifiers[2] = [0.2, 0.1, 0.1, 0.3], [50, 23, 23, 10]
+    selected_ids = wp.empty(len(distances), dtype=int, device="cuda")
+    selected_distances = wp.empty(len(distances), dtype=float, device="cuda")
+    wp.launch(group_minimum_kernel, 256,
+              [wp.array(distances, dtype=float, device="cuda"), wp.array(identifiers, dtype=int, device="cuda"),
+               selected_ids, selected_distances], block_dim=128, device="cuda")
+    expected = [min((float(distance), int(identifier) if identifier >= 0 else 2147483647)
+                    for distance, identifier in zip(row_distances, row_ids))
+                for row_distances, row_ids in zip(distances, identifiers)]
+    np.testing.assert_array_equal(selected_distances.numpy(), [item[0] for item in expected])
+    np.testing.assert_array_equal(selected_ids.numpy(), [item[1] for item in expected])
 
 
 def layered_grid(size=5, spacing=0.02, gap=0.003):
